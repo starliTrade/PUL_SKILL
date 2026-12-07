@@ -99,3 +99,60 @@ related (Windows + Git Bash + bash exec semantics + subprocess socket), not prod
   (1 failure) → **fixed 2026-11-11** (Bo3 auto-settle/majority handling in `scripts/test_http_e2e.py`).
 - **Frontend layer: not executable here** (vitest env crash).
 - **Durable-store/browser layers: skipped** (missing Java / browser).
+
+
+## 2026-12-07 UTC - FLOW-01 (audit C-02): submit path no longer blocks on RTT probes
+
+- Branch `arena/a9a25b53-pul-skill`, base commit `f7b0307` + working-tree fix (not yet committed).
+- Change: `src/pages/ReactionGamePage.tsx` - after a tap, the submit path used to
+  `await measureServerRttMs(...)` (three sequential `/api/ping` samples) BEFORE
+  `submitRoundResult`. The server stamps `observed_ms` on arrival, so the samples
+  inflated the server-observed reaction. The RTT is now cached in `latestRttMsRef`
+  (seeded by the queue-time measurement) and refreshed in the background; submit
+  uses the cached value and never waits for a probe.
+- New regression: `src/pages/ReactionGamePage.flow01.test.tsx` (2 tests). The probe
+  mock NEVER resolves, so any `await` on it stops the submit path.
+- RED evidence (pre-fix behavior temporarily restored): `npx vitest run
+  src/pages/ReactionGamePage.flow01.test.tsx` -> 2 failed,
+  "expected vi.fn() to be called 1 times, but got 0 times".
+- GREEN evidence (fix restored): same command -> 2 passed. Existing C4 regression
+  `ReactionGamePage.tap.test.tsx` -> 4 passed.
+- Static: `npx tsc --noEmit` pass; `npx eslint src/pages/ReactionGamePage.tsx
+  src/pages/ReactionGamePage.flow01.test.tsx --max-warnings 0` pass.
+- Environment note: vitest IS executable on this workstation now (`npx vitest` with
+  Node in PATH). This corrects the earlier "Frontend layer: not executable here
+  (vitest env crash)" verdict for the frontend unit gate.
+- Residual: FLOW-01 acceptance also asks for a measured comparison under injected
+  latency/jitter (claim vs observed, rejection rate) - that needs the FLOW-03
+  adversarial harness and is NOT done. The desktop `practice-duel` E2E failure is
+  still open; the same spec passed on mobile in the same run, which points at
+  environment flakiness rather than a deterministic product bug.
+
+
+## 2026-12-07 UTC - FLOW-02 (audit C-03): one server-owned verdict per round
+
+- Branch `arena/a9a25b53-pul-skill`, base commit `f7b0307` + working-tree changes.
+- Problem: the UI scored rounds by comparing the two players' CLAIMED times,
+  while settlement ranks the SERVER-OBSERVED reaction. With claim and observed
+  in opposite order the screen could award a round (and end on a 2-0) that the
+  server never decided.
+- Change: `Match.public_view` now publishes `roundWinners`, `score` and
+  `matchOver`, computed with the SAME helpers settlement uses
+  (`_round_decidable`, `_round_winner`, `_rank_time`). The client
+  (`ReactionGamePage`) prefers those fields in live scoring, in the
+  round-transition text, and when rebuilding the scoreboard after a reload; the
+  claimed-time comparison survives only as a fallback for an older server.
+- Server tests (`tests/unit/test_engine_protocol.py`): 30 passed, including
+  3 new FLOW-02 tests. The key one plays a round where the CLAIM order and the
+  OBSERVED order disagree and asserts the published verdict follows the
+  observed ranking; another asserts the verdict agrees with `settle()`'s winner.
+- Client tests (`src/pages/ReactionGamePage.flow02.test.tsx`): 2 passed.
+- RED evidence (client changes temporarily reverted): the same file fails -
+  "Unable to find an element with the text: roundLost" (the UI showed the
+  claimed-time winner). GREEN evidence (fix restored): 2 passed.
+- Neighbouring suites: `ReactionGamePage.reload/rematch/tap/flow01` -> 10 passed;
+  `tests/integration/test_match_view_freshness.py` -> passed.
+- Static: `npx tsc --noEmit` pass; `npx eslint` on the touched files pass;
+  `ruff check api/match_engine.py tests/unit/test_engine_protocol.py` pass.
+- Residual: this synchronises the DISPLAYED verdict. The adversarial measurement
+  matrix under injected latency/jitter is FLOW-03 and is not done.

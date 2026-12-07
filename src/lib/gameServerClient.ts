@@ -301,6 +301,17 @@ export interface MatchView {
     valid: boolean;
     rejectReason: string;
   }[];
+  /**
+   * FLOW-02 (audit C-03): the SERVER's authoritative per-round verdict, keyed
+   * by round index. Computed from the observed reaction - the same ranking
+   * settlement uses - so the UI can never show a winner the payout disagrees
+   * with. Optional for older servers; the client falls back only then.
+   */
+  roundWinners?: Record<string, "me" | "opponent" | "tie">;
+  /** Running round-win score from the server, mirroring settlement. */
+  score?: { me: number; opponent: number };
+  /** True once a player holds the best-of-three majority, per the server. */
+  matchOver?: boolean;
 }
 
 /**

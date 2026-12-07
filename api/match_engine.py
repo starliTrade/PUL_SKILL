@@ -344,6 +344,42 @@ class Match:
         else:
             view["opponentTimes"] = {}
             view["opponentSubmitted"] = 0
+        # FLOW-02 (audit C-03) - the AUTHORITATIVE per-round verdict.
+        #
+        # The client used to score rounds by comparing the two players' CLAIMED
+        # times, while settlement ranks the SERVER-OBSERVED reaction. With
+        # claim and observed in opposite order the UI could show (and end on) a
+        # 2-0 the server never decided. These fields are computed by the SAME
+        # helpers settlement uses, so the screen and the payout agree:
+        # `roundWinners` per decided round, the running `score`, and whether the
+        # majority is already `matchOver`.
+        if me and opp_addr:
+            mine_rounds = self.rounds.get(my_addr, {}) or {}
+            opp_rounds = self.rounds.get(opp_addr, {}) or {}
+            rtt_mine = self.min_rtt_ms.get(my_addr)
+            rtt_opp = self.min_rtt_ms.get(opp_addr)
+            winners: dict[str, str] = {}
+            wins_me = wins_opp = 0
+            for idx in range(ROUNDS):
+                if not _round_decidable(mine_rounds, opp_rounds, idx):
+                    continue
+                w = _round_winner(mine_rounds, opp_rounds, idx, rtt_mine, rtt_opp)
+                if w == "a":
+                    winners[str(idx)] = "me"
+                    wins_me += 1
+                elif w == "b":
+                    winners[str(idx)] = "opponent"
+                    wins_opp += 1
+                else:
+                    winners[str(idx)] = "tie"
+            view["roundWinners"] = winners
+            view["score"] = {"me": wins_me, "opponent": wins_opp}
+            needs = ROUNDS // 2 + 1
+            view["matchOver"] = wins_me >= needs or wins_opp >= needs
+        else:
+            view["roundWinners"] = {}
+            view["score"] = {"me": 0, "opponent": 0}
+            view["matchOver"] = False
         return view
 
 

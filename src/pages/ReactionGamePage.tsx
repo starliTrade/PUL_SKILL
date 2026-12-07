@@ -198,6 +198,19 @@ function isWalletCancel(msg: string): boolean {
    * round can submit normally.
    */
   const verifyingRef = useRef<boolean>(false);
+  // FLOW-01: keep the latest measured round trip so round submissions do not
+  // block on a fresh 3-sample ping probe. The server keeps the MINIMUM it has
+  // seen, so submitting with a recent cached value preserves compensation
+  // without delaying the tap; background refreshes keep it fresh.
+  const latestRttMsRef = useRef<number | undefined>(undefined);
+  const refreshServerRttInBackground = useCallback((session: ServerSession | null | undefined) => {
+    if (!session) return;
+    void measureServerRttMs(session)
+      .then((v) => {
+        if (v !== undefined) latestRttMsRef.current = v;
+      })
+      .catch(() => undefined);
+  }, []);
 
   // Randomize calibration target for human latency check
   const randomizeCalibrationTarget = useCallback(() => {
@@ -363,6 +376,7 @@ function isWalletCancel(msg: string): boolean {
           'Could not measure your connection to the duel server. Check your network and try again — staked play needs a verified round trip.'
         );
       }
+      latestRttMsRef.current = queueRtt;
       // Audit M27: a friend challenge reserves the duel for the named address.
       const challengeTarget = challengeOpponent?.trim() || undefined;
       let view = await queueForMatch(session, currentStake, queueRtt, challengeTarget);
@@ -575,6 +589,7 @@ function isWalletCancel(msg: string): boolean {
         if (requeueRtt === undefined) {
           throw new Error('Could not measure your connection to the duel server.');
         }
+        latestRttMsRef.current = requeueRtt;
         const queued = await queueForMatch(
           session,
           view.stake || currentStake,
@@ -657,14 +672,20 @@ function isWalletCancel(msg: string): boolean {
   // this player has not submitted, or finish the match if it already ended.
   const restoreBo3FromServer = useCallback(
     (view: MatchView): { userScore: number; opponentScore: number; currentRound: number } => {
-      let userScore = 0;
-      let opponentScore = 0;
-      for (let idx = 0; idx < 3; idx++) {
-        const mine = view.myTimes?.[String(idx)];
-        const theirs = view.opponentTimes?.[String(idx)];
-        if (mine != null && theirs != null) {
-          if (mine < theirs) userScore++;
-          else if (mine > theirs) opponentScore++;
+      // FLOW-02 (audit C-03): the SERVER's scoreboard is authoritative. The
+      // local rebuild is only a fallback for a server that does not publish
+      // verdicts yet: it compares CLAIMED times, while the server ranks the
+      // OBSERVED reaction, so the two can disagree on who won.
+      let userScore = view.score?.me ?? 0;
+      let opponentScore = view.score?.opponent ?? 0;
+      if (!view.score) {
+        for (let idx = 0; idx < 3; idx++) {
+          const mine = view.myTimes?.[String(idx)];
+          const theirs = view.opponentTimes?.[String(idx)];
+          if (mine != null && theirs != null) {
+            if (mine < theirs) userScore++;
+            else if (mine > theirs) opponentScore++;
+          }
         }
       }
       // Resume at the first round this player has not submitted; if all three
@@ -678,7 +699,8 @@ function isWalletCancel(msg: string): boolean {
         }
       }
       // Reconciliation safety net: a mutual 2-0/2-1 majority must be terminal.
-      if (bo3Decided(userScore, opponentScore)) {
+      // FLOW-02: the server's own matchOver wins when it is published.
+      if (view.matchOver ?? bo3Decided(userScore, opponentScore)) {
         setBo3State({
           userScore,
           opponentScore,
@@ -722,6 +744,9 @@ function isWalletCancel(msg: string): boolean {
       }
       void (async () => {
         try {
+          // FLOW-01: refresh RTT in the background while the round is being set
+          // up so submit can use a recent value without blocking on 3 ping samples.
+          refreshServerRttInBackground(serverSession);
           let targetMs: number;
           let resultProof: string;
           try {
@@ -936,18 +961,38 @@ function isWalletCancel(msg: string): boolean {
       void waitForOpponentDisclosure(roundIndex, userTime);
       return;
     }
+    // FLOW-02 (audit C-03): prefer the SERVER's verdict for this round. The UI
+    // used to score by comparing the two CLAIMED times while the server ranks
+    // the OBSERVED reaction - with claim and observed in opposite order the UI
+    // could show (and end on) a 2-0 the server never decided. The local
+    // comparison is only a fallback for a server that does not publish
+    // verdicts yet.
+    const serverWinner = serverMatchRef.current?.roundWinners?.[String(roundIndex)];
     const roundWinner: 'user' | 'opponent' | 'tie' =
-      userTime < oppMs ? 'user' : userTime > oppMs ? 'opponent' : 'tie';
+      serverWinner === 'me'
+        ? 'user'
+        : serverWinner === 'opponent'
+          ? 'opponent'
+          : serverWinner === 'tie'
+            ? 'tie'
+            : userTime < oppMs
+              ? 'user'
+              : userTime > oppMs
+                ? 'opponent'
+                : 'tie';
     const newRoundResult: RoundResult = {
       roundNumber: roundIndex + 1,
       winner: roundWinner,
       userTime,
       opponentTime: oppMs ?? 0,
     };
-    const newUserScore = bo3State.userScore + (roundWinner === 'user' ? 1 : 0);
-    const newOpponentScore = bo3State.opponentScore + (roundWinner === 'opponent' ? 1 : 0);
+    // FLOW-02: when the server publishes the running score, use it verbatim
+    // instead of incrementing a local counter that can drift from settlement.
+    const serverScore = serverMatchRef.current?.score;
+    const newUserScore = serverScore ? serverScore.me : bo3State.userScore + (roundWinner === 'user' ? 1 : 0);
+    const newOpponentScore = serverScore ? serverScore.opponent : bo3State.opponentScore + (roundWinner === 'opponent' ? 1 : 0);
     const newRounds = [...bo3State.rounds, newRoundResult];
-    const decided = bo3Decided(newUserScore, newOpponentScore);
+    const decided = serverMatchRef.current?.matchOver ?? bo3Decided(newUserScore, newOpponentScore);
 
     setLastRoundResult(newRoundResult);
     setBo3State({
@@ -1255,10 +1300,12 @@ function isWalletCancel(msg: string): boolean {
       try {
         // P0-fix (audit #2): the result MUST carry the per-player proof issued
         // at reveal — without it the server rejects the submission outright.
-        // Audit H1: submit the measured round trip so the server can rank on
-        // the reaction rather than on the distance to the server. Best-effort —
-        // a failed measurement submits uncompensated rather than not at all.
-        const rttMs = await measureServerRttMs(serverSession).catch(() => undefined);
+        // Audit H1/FLOW-01: submit the most recently measured round trip so the
+        // server can rank on reaction rather than distance to the server, but do
+        // not block the tap-to-submit path on a fresh 3-sample probe. A
+        // background refresh keeps the cached value current for later rounds.
+        const rttMs = latestRttMsRef.current;
+        refreshServerRttInBackground(serverSession);
         const res = await submitRoundResult(
           serverSession,
           serverMatch.matchId,

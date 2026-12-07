@@ -252,3 +252,51 @@ def test_view_never_exposes_the_opponents_raw_round_objects(active_match, addr, 
     view = active_match.public_view(for_address=addr)
     assert "rounds" in view and isinstance(view["rounds"], int)  # count, not data
     assert "opponentRounds" not in view
+
+
+# --- FLOW-02 (audit C-03): the server's per-round verdict ----------------------
+def _play_with_claim(match, address, index, claim_ms, observed_ms):
+    """Play one round where the CLAIMED and the SERVER-OBSERVED reaction differ.
+
+    `play_round` makes claim == observed. Here `revealed_at` is rewound so the
+    server observes `observed_ms`, while the submitted claim is `claim_ms` -
+    exactly the gap a client controls and the server does not trust.
+    """
+    engine.commit_intent(match, address, index, _intent(f"{address}-{index}"))
+    target = engine.reveal_target(match, address, index)
+    r = match.rounds[address.lower()][index]
+    r.revealed_at -= (r.target_ms + observed_ms) / 1000.0
+    return engine.submit_result(match, address, index, claim_ms, target["resultProof"])
+
+
+def test_round_verdict_uses_observed_not_claimed_order(active_match, addr, opp_addr):
+    # My CLAIM is faster (200 < 250) but my OBSERVED reaction is slower
+    # (300 > 220): the claimed-time order and the server's ranking disagree.
+    _play_with_claim(active_match, addr, 0, claim_ms=200.0, observed_ms=300.0)
+    _play_with_claim(active_match, opp_addr, 0, claim_ms=250.0, observed_ms=220.0)
+    view = active_match.public_view(for_address=addr)
+    assert view["roundWinners"]["0"] == "opponent"
+    assert view["score"] == {"me": 0, "opponent": 1}
+    # The opponent sees the mirror image of the same verdict.
+    other = active_match.public_view(for_address=opp_addr)
+    assert other["roundWinners"]["0"] == "me"
+    assert other["score"] == {"me": 1, "opponent": 0}
+
+
+def test_round_verdict_is_undecided_until_both_submit(active_match, addr, play_round):
+    play_round(active_match, addr, 0, reaction_ms=250.0)
+    view = active_match.public_view(for_address=addr)
+    assert view["roundWinners"] == {}
+    assert view["score"] == {"me": 0, "opponent": 0}
+    assert view["matchOver"] is False
+
+
+def test_round_verdict_agrees_with_settlement(active_match, addr, opp_addr):
+    for index in range(engine.ROUNDS):
+        _play_with_claim(active_match, addr, index, claim_ms=200.0, observed_ms=300.0)
+        _play_with_claim(active_match, opp_addr, index, claim_ms=250.0, observed_ms=220.0)
+    view = active_match.public_view(for_address=addr)
+    assert view["matchOver"] is True
+    assert view["score"] == {"me": 0, "opponent": 3}
+    settled = engine.settle(active_match)
+    assert settled["winner"] == opp_addr
