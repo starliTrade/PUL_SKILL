@@ -156,3 +156,55 @@ related (Windows + Git Bash + bash exec semantics + subprocess socket), not prod
   `ruff check api/match_engine.py tests/unit/test_engine_protocol.py` pass.
 - Residual: this synchronises the DISPLAYED verdict. The adversarial measurement
   matrix under injected latency/jitter is FLOW-03 and is not done.
+
+
+## 2026-12-08 UTC - FLOW-03 (audit C-01): the OBSERVED reaction must clear the human floor
+
+- Branch `arena/a9a25b53-pul-skill`, base commit `866c277` (FLOW-01/02) + this
+  working-tree change (committed with this entry).
+- Problem (C-01): a client could claim 105ms (the floor) while the server
+  OBSERVED a ~50ms reaction. The claim passed every gate (>= floor, within
+  jitter of observed) and the ranking uses the OBSERVED time - so the submission
+  was accepted and ranked 50ms, beating an honest 250ms player.
+- Change: `_validate_plausibility` now rejects a server-observed reaction below
+  `MIN_HUMAN_MS` ("implausible: server-observed reaction is below human
+  minimum"). Every non-reaction component of the observed time (network, target
+  delivery, rendering) only ADDS to it, so a sub-floor observed value cannot be
+  an honest player. This is the same floor the claim is held to.
+- New adversarial suite `tests/adversarial/test_flow03_timing_claims.py`
+  (14 tests, marker `adversarial`): the exploit at observed [1, 50, 90, 104]ms,
+  the honest control at [106, 150, 250, 450]ms, "subhuman observed cannot win
+  the round", a fabricated claim beyond the jitter allowance, a reported RTT
+  that cannot move the ranking, a committed target that is never re-rolled,
+  per-player salted proofs, and the DIRECT HTTP API (`POST /api/round/result`)
+  which must reject the same 50ms-observed submission - proving the floor lives
+  on the server, not in the client.
+- RED evidence (gate temporarily disabled - `return ...` replaced by `pass`):
+  `pytest tests/adversarial/test_flow03_timing_claims.py` -> 6 failed
+  (the four exploit parametrisations, `test_subhuman_observed_cannot_win_a_round`,
+  and `test_direct_api_cannot_bypass_the_human_floor`). GREEN evidence (gate
+  restored): 14 passed.
+- Determinism: the boundary cases (observed 104ms vs 106ms) freeze
+  `timebase.now` via `monkeypatch` inside `_play`; without the freeze, real
+  wall-clock time between reveal and submit pushed a rewound 104ms over 105ms
+  and flaked. The RTT-ranking test is frozen the same way (its old `abs<1ms`
+  tolerance was real-time noise).
+- Test isolation: the direct-API test installs a `_StoreShim`; it now delegates
+  unknown attributes to the real store so the autouse `_isolate_server_store`
+  teardown (`server.store.memory`) no longer raises `AttributeError`.
+- Neighbouring: `tests/unit/test_engine_protocol.py` -> 30 passed;
+  `tests/integration/test_match_view_freshness.py` -> passed;
+  `tests/integration` first half + the direct-API test -> 97 passed with only
+  the pre-existing `test_health_probe` failures.
+- Static: `ruff check api/match_engine.py tests/adversarial/test_flow03_timing_claims.py`
+  pass; `mypy api/match_engine.py` pass.
+- Environment note: the remaining failures in the wider suite are pre-existing
+  and platform-only on this Windows box - `test_health_probe` (subprocess
+  `WinError 10106`), the `bash`/WSL-dependent `test_e2e_stack_script` /
+  `test_audit_package` / `test_go_live_runbook`, the Windows path assertion in
+  `test_no_sandbox_paths`, and the pre-existing `test_fairness_in_production`
+  `<1ms` real-time flake. None import or exercise the timing gate.
+- Residual: FLOW-03 pins the engine/API behaviour under a controlled clock. A
+  full matrix of injected network latency/jitter across real clients (FLOW-01's
+  second acceptance clause) still needs the local stack (emulator + anvil + API
+  + Vite) and is tracked separately.

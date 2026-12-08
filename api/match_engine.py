@@ -550,6 +550,15 @@ def _validate_plausibility(match: Match, r: Round, measured_ms: float, now: floa
         if elapsed_ms < r.target_ms:
             return "implausible: submitted before the target was displayed"
         observed_reaction = elapsed_ms - r.target_ms
+        # FLOW-03 (audit C-01): the OBSERVED reaction is what ranks the round,
+        # so it must clear the human floor too. Every non-reaction component
+        # (network, target delivery, rendering) only ADDS to it, so a value
+        # below the floor cannot belong to an honest player - it is a client
+        # that reacted faster than a human can process the stimulus. Without
+        # this, a claim of 105ms over a 50ms observed time was accepted and
+        # ranked at 50ms, beating an honest 250ms player.
+        if observed_reaction < MIN_HUMAN_MS:
+            return "implausible: server-observed reaction is below human minimum"
         if observed_reaction + REACTION_JITTER_MS < measured_ms:
             return "implausible: server-observed reaction is faster than the claimed time"
         if measured_ms + SUBMIT_LATENCY_TOLERANCE_MS < observed_reaction:
