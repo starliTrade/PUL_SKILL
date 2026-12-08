@@ -231,3 +231,28 @@ related (Windows + Git Bash + bash exec semantics + subprocess socket), not prod
 - Residual: the FAIR property under REAL injected network latency/jitter (not a
   controlled clock) is the same FLOW-01 second-clause matrix that needs the
   local stack.
+
+
+## 2026-12-08 UTC - MONEY: settlement on a real EVM and the durable (Firestore) path
+
+- Branch `arena/a9a25b53-pul-skill`, commit `346638f` (this entry is the next
+  commit).
+- Local stack brought up WITHOUT the bash scripts (this Windows box has no
+  bash/WSL): `anvil.exe` directly on :8545 (chainId 31337), then `forge create`
+  for MockUSDT (`0x5FbDB2315678afecb367f032d93F642f64180aa3`) and PulsarEscrow
+  (`0xe7f1725E7734CE288F8367e1Bb143E90bb3F0512`) - both exactly the addresses in
+  `contracts/deployments/local.json`. The Firestore emulator was started with
+  `java -jar ~/.cache/pulsar/firestore-emulator-v1.19.8.jar` on :8081.
+- Chain (`pytest -m chain`, env from the manifest: ESCROW_RPC_URL,
+  ORACLE_CHAIN_ID=31337, ESCROW_ADDRESS, ORACLE_PRIVATE_KEY): 11 passed. This is
+  the three-way contract between `api/oracle.py`, `api/onchain.py` and
+  `PulsarEscrow.sol` settling a real duel with a real EIP-191 signature.
+- Durable path (`FIRESTORE_EMULATOR_HOST=127.0.0.1:8081 GCLOUD_PROJECT=demo-pulsar
+  pytest -m emulator`): 17 passed.
+- Non-chain money path (`test_post_commit_side_effects`, `test_keeper`,
+  `test_economy_idempotency`, `test_settle_ledger_order`, `test_settle_domain_error`,
+  `test_claim_and_queue`): 27 passed.
+- Residual: the full browser E2E stack (API :8000 + Vite :3000 + Playwright) and
+  the FLOW-01 real-latency matrix are the remaining local gates; the desktop
+  `practice-duel` flake is still open. Neither changes the money logic verified
+  above.
