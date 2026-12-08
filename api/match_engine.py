@@ -126,6 +126,40 @@ MAX_RATING_BAND = 800.0  # ...but never past this: a queue that never matches
                          # worse than the wait
 
 
+def settlement_deadline_or_none(match: Any) -> int | None:
+    """The refund horizon, or None when the match does not carry one.
+
+    Audit H-25 (2026-10-23): the previous implementation was
+
+        created = float(getattr(match, "created_at", 0.0))
+        activated = float(getattr(match, "activated_at", 0.0) or 0.0)
+        return int(max(created, activated) + MATCH_TIMEOUT_SECONDS)
+
+    A match WITHOUT the timestamps — a Firestore document written by an older
+    schema, a replay record rebuilt from a ledger row, any object that is not a
+    `Match` — therefore produced `0 + 1800` = **1800**, i.e. 1970-01-01. Both
+    callers then did the worst possible thing with that number:
+
+      * `oracle.sign_settlement` clamped the proof deadline to 1800, then refused
+        to sign with "the on-chain MATCH_TIMEOUT has elapsed" — a message that
+        blames the contract for a missing field, so the winner can never claim;
+      * the re-sign sweep in `main.py` compared `now >= 1800`, concluded the duel
+        was "past the on-chain horizon, only refund applies", and skipped it
+        forever.
+
+    A missing field must not be indistinguishable from an ancient one. This
+    returns None for "unknown", so each caller can choose: the oracle signs
+    without clamping (a 10-minute proof is still bounded), and the sweep attempts
+    the re-sign instead of silently giving up on a winner.
+    """
+    created = float(getattr(match, "created_at", 0.0) or 0.0)
+    activated = float(getattr(match, "activated_at", 0.0) or 0.0)
+    origin = max(created, activated)
+    if origin <= 0:
+        return None
+    return int(origin + MATCH_TIMEOUT_SECONDS)
+
+
 def settlement_deadline(match: Any) -> int:
     """Return the contract's refund horizon for this match.
 
@@ -138,10 +172,16 @@ def settlement_deadline(match: Any) -> int:
     (Before H20 the contract anchored on `createdAt` alone, which is why this
     used to read `created_at` unconditionally.)
     """
-    created = float(getattr(match, "created_at", 0.0))
-    activated = float(getattr(match, "activated_at", 0.0) or 0.0)
-    origin = max(created, activated)
-    return int(origin + MATCH_TIMEOUT_SECONDS)
+    horizon = settlement_deadline_or_none(match)
+    if horizon is None:
+        # Loud on purpose: this used to return 1800, which every caller read as
+        # "expired". See `settlement_deadline_or_none` for what that cost.
+        raise ValueError(
+            "settlement_deadline: the match carries no createdAt/activatedAt, so its "
+            "refund horizon is unknown. Use settlement_deadline_or_none() when "
+            "'unknown' is a legitimate answer."
+        )
+    return horizon
 
 # Secret used to MAC result proofs.
 # Audit #6 C4: this was a per-process `secrets.token_bytes(32)`, so with N
@@ -304,6 +344,42 @@ class Match:
         else:
             view["opponentTimes"] = {}
             view["opponentSubmitted"] = 0
+        # FLOW-02 (audit C-03) - the AUTHORITATIVE per-round verdict.
+        #
+        # The client used to score rounds by comparing the two players' CLAIMED
+        # times, while settlement ranks the SERVER-OBSERVED reaction. With
+        # claim and observed in opposite order the UI could show (and end on) a
+        # 2-0 the server never decided. These fields are computed by the SAME
+        # helpers settlement uses, so the screen and the payout agree:
+        # `roundWinners` per decided round, the running `score`, and whether the
+        # majority is already `matchOver`.
+        if me and opp_addr:
+            mine_rounds = self.rounds.get(my_addr, {}) or {}
+            opp_rounds = self.rounds.get(opp_addr, {}) or {}
+            rtt_mine = self.min_rtt_ms.get(my_addr)
+            rtt_opp = self.min_rtt_ms.get(opp_addr)
+            winners: dict[str, str] = {}
+            wins_me = wins_opp = 0
+            for idx in range(ROUNDS):
+                if not _round_decidable(mine_rounds, opp_rounds, idx):
+                    continue
+                w = _round_winner(mine_rounds, opp_rounds, idx, rtt_mine, rtt_opp)
+                if w == "a":
+                    winners[str(idx)] = "me"
+                    wins_me += 1
+                elif w == "b":
+                    winners[str(idx)] = "opponent"
+                    wins_opp += 1
+                else:
+                    winners[str(idx)] = "tie"
+            view["roundWinners"] = winners
+            view["score"] = {"me": wins_me, "opponent": wins_opp}
+            needs = ROUNDS // 2 + 1
+            view["matchOver"] = wins_me >= needs or wins_opp >= needs
+        else:
+            view["roundWinners"] = {}
+            view["score"] = {"me": 0, "opponent": 0}
+            view["matchOver"] = False
         return view
 
 
@@ -474,6 +550,15 @@ def _validate_plausibility(match: Match, r: Round, measured_ms: float, now: floa
         if elapsed_ms < r.target_ms:
             return "implausible: submitted before the target was displayed"
         observed_reaction = elapsed_ms - r.target_ms
+        # FLOW-03 (audit C-01): the OBSERVED reaction is what ranks the round,
+        # so it must clear the human floor too. Every non-reaction component
+        # (network, target delivery, rendering) only ADDS to it, so a value
+        # below the floor cannot belong to an honest player - it is a client
+        # that reacted faster than a human can process the stimulus. Without
+        # this, a claim of 105ms over a 50ms observed time was accepted and
+        # ranked at 50ms, beating an honest 250ms player.
+        if observed_reaction < MIN_HUMAN_MS:
+            return "implausible: server-observed reaction is below human minimum"
         if observed_reaction + REACTION_JITTER_MS < measured_ms:
             return "implausible: server-observed reaction is faster than the claimed time"
         if measured_ms + SUBMIT_LATENCY_TOLERANCE_MS < observed_reaction:

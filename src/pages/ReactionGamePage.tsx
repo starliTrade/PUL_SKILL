@@ -1,13 +1,14 @@
 import React, { useState, useEffect, useRef, useCallback } from 'react';
 import { motion } from 'motion/react';
-import { ArrowLeft, RotateCcw, Trophy, XCircle, ShieldAlert, LoaderCircle, Zap, Fingerprint, ShieldCheck, ArrowUp, ArrowDown, ArrowLeft as ArrowLeftIcon, ArrowRight as ArrowRightIcon, Crosshair, Cpu, Sparkles, Coins, Wallet, Flame, Swords } from 'lucide-react';
+import { ArrowLeft, Clock, RotateCcw, Trophy, XCircle, ShieldAlert, LoaderCircle, Zap, Fingerprint, ShieldCheck, ArrowUp, ArrowDown, ArrowLeft as ArrowLeftIcon, ArrowRight as ArrowRightIcon, Crosshair, Cpu, Sparkles, Coins, Wallet, Flame, Swords } from 'lucide-react';
 import confetti from 'canvas-confetti';
 import { GamePhase, MouseTrajectoryPoint, MatchResolution, TargetVectorDirection, RoundResult, BestOfThreeState } from '../types';
 import { AntiCheat, getRandomOpponent, TargetSpawnConfig } from '../lib/antiCheat';
 import { usePulsarStore } from '../store/usePulsarStore';
 import { XPSummary } from '../lib/xpSystem';
 import { gameServerConfigured, ensureSession, confirmEligibility, measureServerRttMs, queueForMatch, commitRound, revealRoundTarget, submitRoundResult, settleMatch, claimMatch, getMatch, matchIdToBytes32, type ServerSession, type MatchView } from '../lib/gameServerClient';
-import { settleDuel as settleDuelOnChain, refundTimeoutMatch, approveUsdt, createDuel, joinDuel, getDuelState, getTokenDecimals, findSettlementTx } from '../lib/escrowFlow';
+import { settleDuel as settleDuelOnChain, refundTimeoutMatch, approveUsdt, createDuel, joinDuel, getDuelState, getTokenDecimals, findSettlementTx, isDuplicateDepositError } from '../lib/escrowFlow';
+import { acquireDepositLease, releaseDepositLease, type DepositLease } from '../lib/depositLock';
 import { isEscrowConfigured, CHAIN, REFUND_OPENS_AFTER_MINUTES, prizeForStake } from '../lib/chain';
 import { BO3_TARGET_WINS, bo3Decided } from '../lib/bo3';
 import { ethers } from 'ethers';
@@ -46,7 +47,16 @@ export const ReactionGamePage: React.FC<ReactionGamePageProps> = ({
   const [phase, setPhase] = useState<GamePhase>('human-verify');
   const [countdown, setCountdown] = useState<number>(3);
   const [matchResult, setMatchResult] = useState<MatchResolution | null>(null);
-  const [opponent, setOpponent] = useState<string>(opponentName || getRandomOpponent());
+  /**
+   * Audit M-05 (2026-10-22): this used to seed a RANDOM fake name even in a
+   * staked duel, before any opponent existed. The scoreboard then showed a
+   * "rival" the player was never paired with — a fabricated identity on the
+   * money surface. A staked match starts with no opponent (the server supplies
+   * the real address on pairing); practice keeps the cosmetic name.
+   */
+  const [opponent, setOpponent] = useState<string>(
+    opponentName || (stakeAmount > 0 ? '' : getRandomOpponent())
+  );
   const [currentStake, setCurrentStake] = useState<number>(stakeAmount);
   const [showWalletModal, setShowWalletModal] = useState(false);
   const [showCertificateModal, setShowCertificateModal] = useState(false);
@@ -188,6 +198,19 @@ function isWalletCancel(msg: string): boolean {
    * round can submit normally.
    */
   const verifyingRef = useRef<boolean>(false);
+  // FLOW-01: keep the latest measured round trip so round submissions do not
+  // block on a fresh 3-sample ping probe. The server keeps the MINIMUM it has
+  // seen, so submitting with a recent cached value preserves compensation
+  // without delaying the tap; background refreshes keep it fresh.
+  const latestRttMsRef = useRef<number | undefined>(undefined);
+  const refreshServerRttInBackground = useCallback((session: ServerSession | null | undefined) => {
+    if (!session) return;
+    void measureServerRttMs(session)
+      .then((v) => {
+        if (v !== undefined) latestRttMsRef.current = v;
+      })
+      .catch(() => undefined);
+  }, []);
 
   // Randomize calibration target for human latency check
   const randomizeCalibrationTarget = useCallback(() => {
@@ -212,6 +235,29 @@ function isWalletCancel(msg: string): boolean {
         t: performance.now(),
       });
     }
+  };
+
+  /**
+   * Wait until the duel exists on-chain (status >= Created).
+   *
+   * Audit M-07: used when ANOTHER tab is doing the deposit. Polling the chain is
+   * the only source of truth here — a local flag would say "not deposited" while
+   * the other tab's transaction is already mined.
+   */
+  const waitForDuelCreated = async (bytes32: string, timeoutMs = 120_000) => {
+    const deadline = Date.now() + timeoutMs;
+    while (Date.now() < deadline) {
+      try {
+        const st = await getDuelState(bytes32);
+        if (st.status >= 1) return;
+      } catch {
+        // RPC hiccup: keep waiting.
+      }
+      await new Promise((r) => setTimeout(r, 3000));
+    }
+    throw new Error(
+      'The stake deposit did not appear on-chain. Nothing was taken from your wallet by this tab — check your wallet activity before retrying.',
+    );
   };
 
   // Human verify target clicked
@@ -321,7 +367,16 @@ function isWalletCancel(msg: string): boolean {
       await confirmEligibility(session).catch(() => undefined);
       // Audit H1: measure the round trip BEFORE queueing, so the ping cap is
       // evaluated at the entry gate rather than after the first round.
+      // Audit H-03: the server requires the number now — an unmeasurable
+      // connection is a refusal with a clear message, never a silent bypass of
+      // the cap that protects the opponent.
       const queueRtt = await measureServerRttMs(session).catch(() => undefined);
+      if (queueRtt === undefined) {
+        throw new Error(
+          'Could not measure your connection to the duel server. Check your network and try again — staked play needs a verified round trip.'
+        );
+      }
+      latestRttMsRef.current = queueRtt;
       // Audit M27: a friend challenge reserves the duel for the named address.
       const challengeTarget = challengeOpponent?.trim() || undefined;
       let view = await queueForMatch(session, currentStake, queueRtt, challengeTarget);
@@ -351,6 +406,16 @@ function isWalletCancel(msg: string): boolean {
         throw new Error('Escrow is not configured — staked duels are disabled. Practice mode is available.');
       }
       const bytes32 = await matchIdToBytes32(view.matchId);
+
+      // Audit M-07: ONE deposit prompt per duel, across tabs and reloads.
+      //
+      // A ref cannot do this job: it is per-tab and dies on reload. The lease
+      // lives in localStorage, expires on its own (a closed tab must not lock the
+      // player out of their duel), and the loser of the race WAITS for the other
+      // tab's deposit to appear on-chain instead of opening a second wallet
+      // prompt for the same money.
+      const depositLease: DepositLease | null = acquireDepositLease(view.matchId);
+      try {
       if (view.youAreCreator) {
         // Audit 2026-10-13 (found by the phase-10 ranked E2E, from the full
         // ethers error): `createDuel` is NOT idempotent. The contract reverts
@@ -372,14 +437,31 @@ function isWalletCancel(msg: string): boolean {
           // decide, rather than blocking a first-time deposit.
         }
         if (!alreadyDeposited) {
-          await approveUsdt(currentStake);
-          await createDuel(bytes32, currentStake);
+          if (!depositLease) {
+            // Another tab is depositing for this duel. Do not prompt a second
+            // wallet; wait for its transaction to show up instead.
+            await waitForDuelCreated(bytes32);
+          } else {
+            await approveUsdt(currentStake);
+            try {
+              await createDuel(bytes32, currentStake);
+            } catch (e) {
+              // M-07: the other tab (or a double tap) won the race. The deposit
+              // exists — continue instead of failing over money that landed.
+              if (!isDuplicateDepositError(e)) throw e;
+              await waitForDuelCreated(bytes32);
+            }
+          }
         }
       } else {
         // P0-fix — the joiner MUST approve before joinDuel(): the escrow pulls
         // the joiner's stake via transferFrom, which reverts without allowance
         // (its usual result: the creator's deposit locked for the full window).
-        await approveUsdt(currentStake);
+        // M-07: approveUsdt is now a no-op when the allowance already covers the
+        // stake, so a retried flow does not prompt the wallet again.
+        if (depositLease) {
+          await approveUsdt(currentStake);
+        }
         // The joiner then WAITS for the creator's createDuel to confirm
         // on-chain — calling joinDuel earlier reverts ("Match not available")
         // while the approval was already spent on gas. Poll the duel state
@@ -417,7 +499,18 @@ function isWalletCancel(msg: string): boolean {
         if (!created) {
           throw new Error('Opponent stake deposit is not visible on-chain. Nothing was taken from your wallet.');
         }
-        await joinDuel(bytes32);
+        try {
+          await joinDuel(bytes32);
+        } catch (e) {
+          if (!isDuplicateDepositError(e)) throw e;
+          // Already joined (second tab / retry) — the match is Active, which is
+          // exactly the state this step exists to reach.
+          const st = await getDuelState(bytes32);
+          if (st.status < 2) throw e;
+        }
+      }
+      } finally {
+        if (depositLease) releaseDepositLease(depositLease);
       }
 
       sounds.playMatchFound();
@@ -428,7 +521,7 @@ function isWalletCancel(msg: string): boolean {
       // P0-fix: a wallet rejection is NOT cheating — surface it as a cancel
       // with no funds moved, instead of the bot-detected/cheating shell.
       const reason = isWalletCancel(msg)
-        ? `Wallet action cancelled — no funds moved. ${msg}`
+        ? `${t('walletCancelledNoFunds')} ${msg}`
         : msg;
       setMatchResult({ outcome: 'void', yourTime: 0, opponentTime: 0, prize: 0, reason });
       setPhase('bot-detected'); // honest error shell; reason is rendered
@@ -493,6 +586,10 @@ function isWalletCancel(msg: string): boolean {
         // Still unmatched — fall through to the normal queue loop by
         // re-queuing (idempotent) rather than dead-waiting.
         const requeueRtt = await measureServerRttMs(session).catch(() => undefined);
+        if (requeueRtt === undefined) {
+          throw new Error('Could not measure your connection to the duel server.');
+        }
+        latestRttMsRef.current = requeueRtt;
         const queued = await queueForMatch(
           session,
           view.stake || currentStake,
@@ -575,14 +672,20 @@ function isWalletCancel(msg: string): boolean {
   // this player has not submitted, or finish the match if it already ended.
   const restoreBo3FromServer = useCallback(
     (view: MatchView): { userScore: number; opponentScore: number; currentRound: number } => {
-      let userScore = 0;
-      let opponentScore = 0;
-      for (let idx = 0; idx < 3; idx++) {
-        const mine = view.myTimes?.[String(idx)];
-        const theirs = view.opponentTimes?.[String(idx)];
-        if (mine != null && theirs != null) {
-          if (mine < theirs) userScore++;
-          else if (mine > theirs) opponentScore++;
+      // FLOW-02 (audit C-03): the SERVER's scoreboard is authoritative. The
+      // local rebuild is only a fallback for a server that does not publish
+      // verdicts yet: it compares CLAIMED times, while the server ranks the
+      // OBSERVED reaction, so the two can disagree on who won.
+      let userScore = view.score?.me ?? 0;
+      let opponentScore = view.score?.opponent ?? 0;
+      if (!view.score) {
+        for (let idx = 0; idx < 3; idx++) {
+          const mine = view.myTimes?.[String(idx)];
+          const theirs = view.opponentTimes?.[String(idx)];
+          if (mine != null && theirs != null) {
+            if (mine < theirs) userScore++;
+            else if (mine > theirs) opponentScore++;
+          }
         }
       }
       // Resume at the first round this player has not submitted; if all three
@@ -596,7 +699,8 @@ function isWalletCancel(msg: string): boolean {
         }
       }
       // Reconciliation safety net: a mutual 2-0/2-1 majority must be terminal.
-      if (bo3Decided(userScore, opponentScore)) {
+      // FLOW-02: the server's own matchOver wins when it is published.
+      if (view.matchOver ?? bo3Decided(userScore, opponentScore)) {
         setBo3State({
           userScore,
           opponentScore,
@@ -640,6 +744,9 @@ function isWalletCancel(msg: string): boolean {
       }
       void (async () => {
         try {
+          // FLOW-01: refresh RTT in the background while the round is being set
+          // up so submit can use a recent value without blocking on 3 ping samples.
+          refreshServerRttInBackground(serverSession);
           let targetMs: number;
           let resultProof: string;
           try {
@@ -773,11 +880,23 @@ function isWalletCancel(msg: string): boolean {
    * reason to settle. Poll until the disclosure arrives, or until the server
    * reports the match terminal (settled/void), and only then finish.
    */
+  /**
+   * Wait for the opponent's disclosed time, then for the SERVER's verdict.
+   *
+   * Audit M-06 (2026-10-22): this used to give up after 120 seconds and call the
+   * result `void` — a money claim ("refunded") produced by a local timer, long
+   * before the server's own grace window (SETTLE_GRACE, 8 minutes) can decide.
+   * The result screen renders anything that is not a win as "Defeat", so a
+   * player who was about to win was told they had lost.
+   *
+   * Now the wait covers the server's horizon, and running out of patience is
+   * reported as `pending`: unknown, not decided by us.
+   */
   const waitForOpponentDisclosure = async (roundIndex: number, userTime: number) => {
     const session = serverSessionRef.current;
     const match = serverMatchRef.current;
     if (!session || !match) return;
-    const deadline = Date.now() + 120_000;
+    const deadline = Date.now() + (REFUND_OPENS_AFTER_MINUTES * 60 + 30) * 1000;
     let delay = 1500;
     while (Date.now() < deadline) {
       await new Promise((r) => setTimeout(r, delay));
@@ -798,14 +917,24 @@ function isWalletCancel(msg: string): boolean {
         // A read hiccup is not a reason to eject the player; keep waiting.
       }
     }
-    // The server's grace window will settle this match; say so honestly rather
-    // than forcing a settle the server will refuse.
+    // Still undecided, and it is NOT ours to decide. Ask once more (the last
+    // poll may have raced the settlement), then report `pending`.
+    try {
+      const finalView = await getMatch(session, match.matchId);
+      applyServerMatch(finalView);
+      if (finalView.status === 'settled' || finalView.status === 'void') {
+        void finishServerMatch(bo3State.rounds, bo3State.userScore, bo3State.opponentScore, userTime, 0);
+        return;
+      }
+    } catch {
+      /* fall through to pending */
+    }
     setMatchResult({
-      outcome: 'void',
+      outcome: 'pending',
       yourTime: userTime,
       opponentTime: 0,
       prize: 0,
-      reason: `Waiting for your opponent's result — the duel settles automatically within the ${REFUND_OPENS_AFTER_MINUTES}-minute escrow window.`,
+      reason: `The server has not decided this duel yet. It settles automatically within the ${REFUND_OPENS_AFTER_MINUTES}-minute escrow window; your result is recorded and your stake is in escrow until then.`,
     });
     setPhase('result');
   };
@@ -832,18 +961,38 @@ function isWalletCancel(msg: string): boolean {
       void waitForOpponentDisclosure(roundIndex, userTime);
       return;
     }
+    // FLOW-02 (audit C-03): prefer the SERVER's verdict for this round. The UI
+    // used to score by comparing the two CLAIMED times while the server ranks
+    // the OBSERVED reaction - with claim and observed in opposite order the UI
+    // could show (and end on) a 2-0 the server never decided. The local
+    // comparison is only a fallback for a server that does not publish
+    // verdicts yet.
+    const serverWinner = serverMatchRef.current?.roundWinners?.[String(roundIndex)];
     const roundWinner: 'user' | 'opponent' | 'tie' =
-      userTime < oppMs ? 'user' : userTime > oppMs ? 'opponent' : 'tie';
+      serverWinner === 'me'
+        ? 'user'
+        : serverWinner === 'opponent'
+          ? 'opponent'
+          : serverWinner === 'tie'
+            ? 'tie'
+            : userTime < oppMs
+              ? 'user'
+              : userTime > oppMs
+                ? 'opponent'
+                : 'tie';
     const newRoundResult: RoundResult = {
       roundNumber: roundIndex + 1,
       winner: roundWinner,
       userTime,
       opponentTime: oppMs ?? 0,
     };
-    const newUserScore = bo3State.userScore + (roundWinner === 'user' ? 1 : 0);
-    const newOpponentScore = bo3State.opponentScore + (roundWinner === 'opponent' ? 1 : 0);
+    // FLOW-02: when the server publishes the running score, use it verbatim
+    // instead of incrementing a local counter that can drift from settlement.
+    const serverScore = serverMatchRef.current?.score;
+    const newUserScore = serverScore ? serverScore.me : bo3State.userScore + (roundWinner === 'user' ? 1 : 0);
+    const newOpponentScore = serverScore ? serverScore.opponent : bo3State.opponentScore + (roundWinner === 'opponent' ? 1 : 0);
     const newRounds = [...bo3State.rounds, newRoundResult];
-    const decided = bo3Decided(newUserScore, newOpponentScore);
+    const decided = serverMatchRef.current?.matchOver ?? bo3Decided(newUserScore, newOpponentScore);
 
     setLastRoundResult(newRoundResult);
     setBo3State({
@@ -864,10 +1013,10 @@ function isWalletCancel(msg: string): boolean {
     else if (roundWinner === 'opponent') sounds.playHit();
     setRoundTransitionMessage(
       newUserScore === 1 && newOpponentScore === 1
-        ? 'TIE 1 - 1! DECIDING ROUND (MATCH POINT)!'
+        ? t('roundTieDecider')
         : roundWinner === 'user'
-          ? `ROUND ${roundIndex + 1} WON!`
-          : `ROUND ${roundIndex + 1} LOST!`
+          ? t('roundWon', { n: roundIndex + 1 })
+          : t('roundLost', { n: roundIndex + 1 })
     );
     setPhase('round-transition');
     roundTransitionTimeoutRef.current = setTimeout(() => setPhase('ready'), 1900);
@@ -1084,8 +1233,8 @@ function isWalletCancel(msg: string): boolean {
           const claim = await claimMatch(serverSession, serverMatch.matchId, txHash);
           setOnchainAction(
             claim.onChainProof
-              ? `Claimed and recorded: ${txHash.slice(0, 10)}…${txHash.slice(-8)}`
-              : 'Payout confirmed; server ledger verification is pending.',
+              ? t('claimedAndRecorded', { hash: `${txHash.slice(0, 10)}…${txHash.slice(-8)}` })
+              : t('payoutConfirmedPending'),
           );
         } catch (claimError) {
           reportError(claimError, { context: 'settlement_claim_retry', matchId: serverMatch.matchId });
@@ -1097,20 +1246,28 @@ function isWalletCancel(msg: string): boolean {
       sounds.playWin();
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      setOnchainAction(isWalletCancel(msg) ? `Cancelled — no funds moved. ${msg}` : `Retry failed: ${msg}`);
+      setOnchainAction(
+        isWalletCancel(msg)
+          ? `${t('cancelledNoFunds')} ${msg}`
+          : t('retryFailed', { reason: msg })
+      );
     }
   };
 
   const refundDuel = async (): Promise<void> => {
     if (!serverMatch) return;
-    setOnchainAction(`Requesting timeout refund… (succeeds after the ${REFUND_OPENS_AFTER_MINUTES}-minute escrow timeout)`);
+    setOnchainAction(t('refundRequesting', { minutes: REFUND_OPENS_AFTER_MINUTES }));
     try {
       const bytes32 = await matchIdToBytes32(serverMatch.matchId);
       const txHash = await refundTimeoutMatch(bytes32);
-      setOnchainAction(`Refund submitted: ${txHash.slice(0, 10)}…${txHash.slice(-8)}`);
+      setOnchainAction(t('refundSubmitted', { hash: `${txHash.slice(0, 10)}…${txHash.slice(-8)}` }));
     } catch (err: unknown) {
       const msg = err instanceof Error ? err.message : String(err);
-      setOnchainAction(isWalletCancel(msg) ? `Cancelled — no funds moved. ${msg}` : `Refund failed (likely before the ${REFUND_OPENS_AFTER_MINUTES}-minute timeout): ${msg}`);
+      setOnchainAction(
+        isWalletCancel(msg)
+          ? `${t('cancelledNoFunds')} ${msg}`
+          : t('refundFailed', { minutes: REFUND_OPENS_AFTER_MINUTES, reason: msg })
+      );
     }
   };
 
@@ -1143,10 +1300,12 @@ function isWalletCancel(msg: string): boolean {
       try {
         // P0-fix (audit #2): the result MUST carry the per-player proof issued
         // at reveal — without it the server rejects the submission outright.
-        // Audit H1: submit the measured round trip so the server can rank on
-        // the reaction rather than on the distance to the server. Best-effort —
-        // a failed measurement submits uncompensated rather than not at all.
-        const rttMs = await measureServerRttMs(serverSession).catch(() => undefined);
+        // Audit H1/FLOW-01: submit the most recently measured round trip so the
+        // server can rank on reaction rather than distance to the server, but do
+        // not block the tap-to-submit path on a fresh 3-sample probe. A
+        // background refresh keeps the cached value current for later rounds.
+        const rttMs = latestRttMsRef.current;
+        refreshServerRttInBackground(serverSession);
         const res = await submitRoundResult(
           serverSession,
           serverMatch.matchId,
@@ -1338,9 +1497,19 @@ function isWalletCancel(msg: string): boolean {
         opponentTime: avgOppTime,
         yourTime: avgUserTime,
         timestamp: Date.now(),
-      }).then((xpRes) => {
-        setXpSummary(xpRes);
-      });
+      })
+        .then((xpRes) => {
+          setXpSummary(xpRes);
+        })
+        .catch((err: unknown) => {
+          // Audit H-17 (2026-10-22): this promise had no rejection handler. The
+          // profile document the ledger writes has no `history` field, so
+          // `recordMatch` threw on the FIRST ranked duel and the rejection was
+          // silent — the result screen simply never showed XP. The store now
+          // normalises the document; this handler makes any remaining failure
+          // visible instead of swallowing it again.
+          console.warn('Could not record the match locally:', err);
+        });
 
       if (finalWinner === 'win') {
         sounds.playWin();
@@ -1466,7 +1635,7 @@ function isWalletCancel(msg: string): boolean {
             stays LTR via `flex-row`; only the numeric/hex fragments below keep
             an explicit LTR direction, which is where it is actually needed. */}
         <div className="flex items-center gap-3">
-          <div className="text-right">
+          <div className="text-end">
             <div className="text-[10px] text-zinc-500 uppercase tracking-wider font-mono">{t('bestOfThree')}</div>
             <div className="text-xs font-semibold text-zinc-200">
               {isServerMode && opponent.startsWith('0x') ? (
@@ -1577,7 +1746,7 @@ function isWalletCancel(msg: string): boolean {
             <LoaderCircle className="w-10 h-10 text-emerald-400 animate-spin mb-3" />
             <h3 className="text-base font-semibold text-white">{t('serverMatchmaking')}</h3>
             <p className="text-xs text-zinc-400 mt-1 animate-pulse">{t('serverWaitingOpponent')}</p>
-            <div className="mt-4 text-[10px] font-mono text-zinc-500 flex items-start gap-1.5 text-left">
+            <div className="mt-4 text-[10px] font-mono text-zinc-500 flex items-start gap-1.5 text-start">
               <ShieldCheck className="w-3.5 h-3.5 text-emerald-400 shrink-0 mt-px" />
               <span>{t('serverModeNote')}</span>
             </div>
@@ -1752,7 +1921,8 @@ function isWalletCancel(msg: string): boolean {
               </div>
             )}
 
-            {/* PHASE 4: Action Phase (DYNAMIC SPATIAL VECTOR TARGET - 100% Anti-Bot) */}
+            {/* PHASE 4: Action Phase (DYNAMIC SPATIAL VECTOR TARGET — audit C-02b: no
+                anti-bot check exists here; the server decides with the timing floor) */}
             {phase === 'action' && spawnConfig && (
               <div className="relative w-full h-[360px] linear-card overflow-hidden flex items-center justify-center">
                 {/* Ambient subtle radar ring centered at spawn position */}
@@ -1797,7 +1967,7 @@ function isWalletCancel(msg: string): boolean {
               </div>
             )}
 
-            {/* PHASE 5: Verifying Phase with Biometric Engine Telemetry */}
+            {/* PHASE 5: Verifying Phase — the server confirms the round */}
             {phase === 'verifying' && (
               <motion.div
                 initial={{ opacity: 0 }}
@@ -1875,7 +2045,7 @@ function isWalletCancel(msg: string): boolean {
                     </span>
                   </div>
                   <div className="flex justify-between items-center">
-                    <span className="text-zinc-400">{opponent}</span>
+                    <span className="text-zinc-400">{opponent || t('oppPlayer')}</span>
                     <span
                       className={cn(
                         'font-mono font-bold',
@@ -1992,11 +2162,15 @@ function isWalletCancel(msg: string): boolean {
                     'w-16 h-16 rounded-full flex items-center justify-center mb-3',
                     matchResult.outcome === 'win'
                       ? 'bg-emerald-500/15 border border-emerald-400/30'
-                      : 'bg-sky-950/50 border border-sky-400/30 shadow-[0_0_20px_rgba(56,189,248,0.15)]'
+                      : matchResult.outcome === 'pending'
+                        ? 'bg-amber-500/15 border border-amber-400/30'
+                        : 'bg-sky-950/50 border border-sky-400/30 shadow-[0_0_20px_rgba(56,189,248,0.15)]'
                   )}
                 >
                   {matchResult.outcome === 'win' ? (
                     <Trophy className="w-8 h-8 text-emerald-400" />
+                  ) : matchResult.outcome === 'pending' ? (
+                    <Clock className="w-8 h-8 text-amber-300" />
                   ) : (
                     <XCircle className="w-8 h-8 text-sky-400" />
                   )}
@@ -2006,12 +2180,31 @@ function isWalletCancel(msg: string): boolean {
                 <h2
                   className={cn(
                     'text-2xl font-bold tracking-tight',
-                    matchResult.outcome === 'win' ? 'text-emerald-400' : 'text-sky-300'
+                    matchResult.outcome === 'win'
+                      ? 'text-emerald-400'
+                      : matchResult.outcome === 'pending'
+                        ? 'text-amber-300'
+                        : 'text-sky-300'
                   )}
                 >
-                  {matchResult.outcome === 'win' ? t('matchVictory') : t('matchDefeat')}
+                  {matchResult.outcome === 'win'
+                    ? t('matchVictory')
+                    : matchResult.outcome === 'pending'
+                      ? t('matchPending')
+                      : matchResult.outcome === 'void'
+                        ? t('matchVoid')
+                        : t('matchDefeat')}
                 </h2>
                 </div>
+
+                {/* Audit M-06: a pending duel explains itself, because "the
+                    server has not decided" is not an outcome a player can read
+                    from a score line. */}
+                {matchResult.outcome === 'pending' && matchResult.reason && (
+                  <p className="text-[11px] leading-snug text-amber-200/80 mt-2">
+                    {matchResult.reason}
+                  </p>
+                )}
 
                 <div className="text-xs font-mono text-zinc-400 mt-1">
                   {t('finalScore')}: {matchResult.userScore} - {matchResult.opponentScore}
@@ -2065,7 +2258,7 @@ function isWalletCancel(msg: string): boolean {
 
                 {/* Round by Round Breakdown */}
                 <div className="linear-card p-3.5 w-full mt-3 space-y-2">
-                  <div className="text-[11px] font-mono font-semibold text-zinc-300 text-left border-b border-white/[0.06] pb-1.5 flex justify-between">
+                  <div className="text-[11px] font-mono font-semibold text-zinc-300 text-start border-b border-white/[0.06] pb-1.5 flex justify-between">
                     <span>{t('roundByRound')}</span>
                     <span className="text-zinc-500">{t('speedMs')}</span>
                   </div>
@@ -2102,7 +2295,7 @@ function isWalletCancel(msg: string): boolean {
                     initial={{ opacity: 0, y: 6 }}
                     animate={{ opacity: 1, y: 0 }}
                     transition={{ delay: 0.15 }}
-                    className="w-full mt-3 p-3 rounded-xl bg-zinc-950/80 border border-white/[0.08] text-left space-y-2"
+                    className="w-full mt-3 p-3 rounded-xl bg-zinc-950/80 border border-white/[0.08] text-start space-y-2"
                   >
                     <div className="flex items-center justify-between">
                       <div className="flex items-center gap-1.5 text-xs font-medium text-zinc-300">
@@ -2149,7 +2342,7 @@ function isWalletCancel(msg: string): boolean {
                     (trusted events, human reaction floor). Ranked-duel
                     validation is the server's timing gates. */}
                 {matchResult.telemetry && (
-                  <div className="w-full mt-3 p-3 rounded-xl bg-white/[0.02] border border-white/[0.05] text-left space-y-2">
+                  <div className="w-full mt-3 p-3 rounded-xl bg-white/[0.02] border border-white/[0.05] text-start space-y-2">
                     <div className="flex items-center justify-between text-[11px]">
                       <div className="flex items-center gap-1.5 text-zinc-300 font-medium">
                         <ShieldCheck className="w-3.5 h-3.5 text-emerald-400" />
@@ -2173,7 +2366,7 @@ function isWalletCancel(msg: string): boolean {
 
                 {/* Guest Account Callout */}
                 {!wallet.connected && (
-                  <div className="w-full mt-3 p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-left flex items-center justify-between">
+                  <div className="w-full mt-3 p-2.5 rounded-xl bg-emerald-500/10 border border-emerald-500/20 text-start flex items-center justify-between">
                     <div className="flex items-center gap-2">
                       <Wallet className="w-4 h-4 text-emerald-400 shrink-0" />
                       <div>
@@ -2235,14 +2428,17 @@ function isWalletCancel(msg: string): boolean {
       </main>
 
       {/* Duel Cryptographic Certificate Modal */}
-      {matchResult && (
+      {matchResult && matchResult.outcome !== 'pending' && (
         <DuelCertificateModal
           isOpen={showCertificateModal}
           onClose={() => setShowCertificateModal(false)}
           match={{
             id: serverMatch?.matchId || `PULSAR-${Date.now().toString(36).toUpperCase()}`,
             game: 'reaction',
-            result: matchResult.outcome === 'win' ? 'win' : 'loss',
+            // Audit M-06: an undecided duel is not a loss. The certificate is a
+            // record of a result; for `pending` there is no result yet, so it is
+            // not offered at all (the caller closes this path — see below).
+            result: matchResult.outcome === 'void' ? 'void' : matchResult.outcome === 'win' ? 'win' : 'loss',
             entryFee: currentStake,
             prize: matchResult.outcome === 'win' ? matchResult.prize || prizeForStake(currentStake) : 0,
             yourTime: matchResult.yourTime,

@@ -124,8 +124,21 @@ def test_the_rtt_record_survives_a_durable_round_trip():
 # --- the RTT exploit (audit HIGH-6) -------------------------------------------
 
 
-def test_a_reported_rtt_cannot_change_the_ranking(active_match, addr, opp_addr, play_round):
+def test_a_reported_rtt_cannot_change_the_ranking(
+    active_match, addr, opp_addr, play_round, monkeypatch
+):
     """The compensation is gone: the ranking is the server-observed reaction."""
+    # `play_round` rewinds `revealed_at` against the REAL clock, so two
+    # sequential plays differ by the wall time between them (microseconds to a
+    # few ms). With a 1ms tolerance that flaked under load. Freeze the clock so
+    # both observed reactions are exactly 250ms and the assertion measures the
+    # ranking rule, not scheduling noise.
+    import timebase
+
+    frozen = timebase.now()
+    monkeypatch.setattr(timebase, "now", lambda: frozen)
+    monkeypatch.setattr(timebase, "now_ms", lambda: int(frozen * 1000))
+
     play_round(active_match, addr, 0, 250.0)
     play_round(active_match, opp_addr, 0, 250.0)
 
