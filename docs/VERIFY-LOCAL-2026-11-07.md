@@ -256,3 +256,32 @@ related (Windows + Git Bash + bash exec semantics + subprocess socket), not prod
   the FLOW-01 real-latency matrix are the remaining local gates; the desktop
   `practice-duel` flake is still open. Neither changes the money logic verified
   above.
+
+
+## 2026-12-08 UTC - E2E: the desktop `practice-duel` `page.goto` timeout is a font problem
+
+- Branch `arena/a9a25b53-pul-skill`, commit with this entry.
+- Reproduced the open flake on a full local stack (anvil :8545 with the manifest
+  escrow, Firestore emulator :8081, API :8000 on the firestore store, Vite
+  :3000). `playwright test e2e/practice-duel.spec.ts --project=desktop` failed
+  at `page.goto('/lobby')` after 60s with "navigating ... waiting until 'load'".
+- Root cause: `index.html` loaded the Google Fonts stylesheet as a render-blocking
+  `<link rel="stylesheet">` from `fonts.googleapis.com`. On this box that request
+  measured **44.3s** (reachable, just very slow), and the document `load` event
+  waits for it. So the first navigation timed out on a THIRD-PARTY CDN, not on
+  the app. `GET /lobby` itself returned 200 in 12.9s (Vite cold transform), well
+  under the timeout.
+- Fix: the font stylesheet is now loaded asynchronously
+  (`media="print" onload="this.media='all'"`) with a `<noscript>` fallback. A
+  slow CDN now degrades the font, not the app's `load`/first paint. This is a
+  real robustness improvement (first load no longer depends on an external CDN),
+  not a test-only change. `npx vite build` passes.
+- Evidence: before -> `page.goto` timed out at 60s ("waiting until load"); after
+  -> `page.goto` succeeds and the spec advances past it.
+- Residual (separate, still open): the spec now fails at the next step, clicking
+  "Free Training". The failure screenshot shows a full-viewport `Suspense`
+  fallback ("LOADING…") while the lazy route chunk loads; on a cold Vite DEV
+  server that transform is slow and the click's actionability loop stalls. This
+  is not the goto/font bug. The likely robust fix is to run E2E against a
+  pre-built `vite preview` (deterministic chunks) instead of the dev server, or
+  to make the click wait for the lazy route to settle; that is the next E2E task.
