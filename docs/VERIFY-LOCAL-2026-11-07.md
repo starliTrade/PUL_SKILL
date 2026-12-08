@@ -208,3 +208,26 @@ related (Windows + Git Bash + bash exec semantics + subprocess socket), not prod
   full matrix of injected network latency/jitter across real clients (FLOW-01's
   second acceptance clause) still needs the local stack (emulator + anvil + API
   + Vite) and is tracked separately.
+
+
+## 2026-12-08 UTC - FAIR: closest-connection pairing and RTT-ranking gate
+
+- Branch `arena/a9a25b53-pul-skill`, commit `1d3b69a`.
+- Status: FAIR is already implemented in production and tested. The ping cap is
+  an entry gate (`store.check_ping_cap`, audit H1/CRITICAL-2), the rating band
+  widens with wait time (`_rating_band`, H23), and pairing chooses the closest
+  reported connection among compatible opponents (`_pick_pair`/`choose_opponent`
+  in `api/store.py`, H1). Reservation (friend challenge, M27) outranks the
+  closest-connection tiebreak.
+- Evidence: `tests/unit/test_fairness.py` + `tests/integration/test_fairness_in_production.py`
+  -> 19 passed, three consecutive runs (stable).
+- Flake fixed: `test_a_reported_rtt_cannot_change_the_ranking` compared two
+  observed times produced by rewinding against the REAL clock, with a 1ms
+  tolerance; under load it failed at `abs = 1.008ms`. The test now freezes
+  `timebase.now`, so both observed reactions are exactly 250ms and the
+  assertion measures the ranking rule (a client-reported RTT cannot move it),
+  not scheduling noise. This is a test-determinism fix only; the production
+  ranking rule is unchanged and was already correct.
+- Residual: the FAIR property under REAL injected network latency/jitter (not a
+  controlled clock) is the same FLOW-01 second-clause matrix that needs the
+  local stack.
